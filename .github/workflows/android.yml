@@ -28,6 +28,10 @@ jobs:
           cp android/app/src/main/AndroidManifest.xml LifespanDT5Sync/android/app/src/main/AndroidManifest.xml
           cd LifespanDT5Sync
           npm install --no-audit --no-fund
+      - name: Set Android minimum SDK for Health Connect
+        run: |
+          sed -i 's/minSdkVersion = 24/minSdkVersion = 26/' LifespanDT5Sync/android/build.gradle
+          grep -n 'minSdkVersion' LifespanDT5Sync/android/build.gradle
       - name: Build debug APK
         working-directory: LifespanDT5Sync/android
         run: ./gradlew --no-daemon assembleDebug
