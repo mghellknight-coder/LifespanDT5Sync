@@ -1,0 +1,41 @@
+name: Android debug APK
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Generate React Native Android scaffold
+        run: npx --yes @react-native-community/cli@15.1.3 init LifespanDT5Sync --version 0.76.5 --skip-install --package-name com.lifespandt5sync
+      - name: Overlay app source and dependencies
+        run: |
+          cp package.json LifespanDT5Sync/package.json
+          cp App.tsx LifespanDT5Sync/App.tsx
+          cp -R src LifespanDT5Sync/src
+          cp android/app/src/main/AndroidManifest.xml LifespanDT5Sync/android/app/src/main/AndroidManifest.xml
+          cd LifespanDT5Sync
+          npm install --no-audit --no-fund
+      - name: Build debug APK
+        working-directory: LifespanDT5Sync/android
+        run: ./gradlew --no-daemon assembleDebug
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: LifeSpan-DT5-debug-apk
+          path: LifespanDT5Sync/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
