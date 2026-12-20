@@ -1,7 +1,7 @@
 name: Android installable APK
 on:
   push:
-    branches: [main]
+    branches: [main, diagnostic-capture-export]
   workflow_dispatch:
 permissions:
   contents: read
