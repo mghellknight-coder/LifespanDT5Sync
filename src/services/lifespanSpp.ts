@@ -99,12 +99,18 @@ export class LifespanSppService {
     await this.disconnect();
     this.log('SYS', `Connecting to ${device.name || device.address} via Bluetooth Classic SPP...`);
 
-    const connected = await device.connect({
-      CONNECTOR_TYPE: 'rfcomm',
-      DELIMITER: '',
-      READ_SIZE: 64,
-      UUID: LIFESPAN_SPP_UUID,
-    } as Record<string, unknown>);
+    let connected: boolean;
+    try {
+      connected = await device.connect({
+        CONNECTOR_TYPE: 'rfcomm',
+        DELIMITER: '',
+        READ_SIZE: 64,
+        UUID: LIFESPAN_SPP_UUID,
+      } as Record<string, unknown>);
+    } catch (err) {
+      this.log('SYS', `Connection error: ${err instanceof Error ? err.message : String(err)}`);
+      throw err;
+    }
 
     if (!connected) {
       this.log('SYS', 'Connection failed.');
@@ -240,7 +246,7 @@ export class LifespanSppService {
     if (incomingBytes.length === 0) {
       return;
     }
-    this.log('RX', `chunk (${incomingBytes.length} byte(s)): ${bytesToHex(incomingBytes)}`);
+    this.log('RX', `chunk (${incomingBytes.length} byte(s); pending=${this.pendingResponse?.label ?? 'none'}): ${bytesToHex(incomingBytes)}`);
     this.rxBuffer.push(...incomingBytes);
 
     // Brandon's SPP implementation reads six bytes per reply. On this DT5
