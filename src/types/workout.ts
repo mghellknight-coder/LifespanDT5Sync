@@ -20,6 +20,8 @@ export interface TreadmillTelemetry {
   speedKmh: number;
   steps: number;
   distanceKm: number;
+  calories?: number;
+  treadmillTimeSec?: number;
   rawHex?: string;
 }
 
