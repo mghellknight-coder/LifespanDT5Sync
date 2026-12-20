@@ -59,7 +59,7 @@ export class LifespanSppService {
   private log(direction: 'TX' | 'RX' | 'SYS', payload: string) {
     this.onLog?.({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      timestamp: new Date().toISOString().slice(11, 23),
+      timestamp: new Date().toISOString(),
       direction,
       payload,
     });
@@ -240,7 +240,7 @@ export class LifespanSppService {
     if (incomingBytes.length === 0) {
       return;
     }
-    this.log('RX', bytesToHex(incomingBytes));
+    this.log('RX', `chunk (${incomingBytes.length} byte(s)): ${bytesToHex(incomingBytes)}`);
     this.rxBuffer.push(...incomingBytes);
 
     // Brandon's SPP implementation reads six bytes per reply. On this DT5
