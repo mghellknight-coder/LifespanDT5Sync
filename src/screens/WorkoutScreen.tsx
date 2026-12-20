@@ -2,6 +2,7 @@ import React, {useEffect, useRef, useState} from 'react';
 import {
   Alert,
   FlatList,
+  NativeModules,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -40,6 +41,9 @@ export function WorkoutScreen({profile, workouts, onWorkoutsUpdated}: Props) {
   const [connectedName, setConnectedName] = useState<string | null>(null);
   const [showDebug, setShowDebug] = useState(false);
   const [logs, setLogs] = useState<HexLogEntry[]>([]);
+  const [isCapturing, setIsCapturing] = useState(false);
+  const captureRef = useRef<HexLogEntry[]>([]);
+  const isCapturingRef = useRef(false);
 
   const [isActive, setIsActive] = useState(false);
   const [startTimeIso, setStartTimeIso] = useState<string | null>(null);
@@ -69,6 +73,9 @@ export function WorkoutScreen({profile, workouts, onWorkoutsUpdated}: Props) {
       },
       entry => {
         setLogs(prev => [entry, ...prev].slice(0, 60));
+        if (isCapturingRef.current) {
+          captureRef.current.push(entry);
+        }
       },
     );
   }, [isActive]);
@@ -82,6 +89,64 @@ export function WorkoutScreen({profile, workouts, onWorkoutsUpdated}: Props) {
     }, 1000);
     return () => clearInterval(timer);
   }, [isActive]);
+
+  const handleStartCapture = () => {
+    captureRef.current = [{
+      id: `capture-start-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      direction: 'SYS',
+      payload: 'Diagnostic capture started. Connect to the DT5 now to include SPP initialisation.',
+    }];
+    isCapturingRef.current = true;
+    setIsCapturing(true);
+  };
+
+  const handleStopCapture = () => {
+    captureRef.current.push({
+      id: `capture-stop-${Date.now()}`,
+      timestamp: new Date().toISOString(),
+      direction: 'SYS',
+      payload: 'Diagnostic capture stopped.',
+    });
+    isCapturingRef.current = false;
+    setIsCapturing(false);
+  };
+
+  const handleExportCapture = async () => {
+    if (isCapturingRef.current) {
+      Alert.alert('Capture still running', 'Stop the capture before exporting the TXT file.');
+      return;
+    }
+    if (captureRef.current.length === 0) {
+      Alert.alert('No capture', 'Start a capture before exporting a diagnostic log.');
+      return;
+    }
+
+    const createdAt = new Date().toISOString();
+    const fileName = `DT5_SPP_${createdAt.replace(/[:.]/g, '-').replace('T', '_').replace('Z', '')}.txt`;
+    const lines = [
+      'LifeSpan DT5 Bluetooth Classic SPP diagnostic capture',
+      `Exported: ${createdAt}`,
+      `Entries: ${captureRef.current.length}`,
+      'Raw RX entries preserve each Bluetooth read chunk boundary.',
+      '',
+      ...captureRef.current.map(
+        entry => `${entry.timestamp} [${entry.direction}] ${entry.payload}`,
+      ),
+      '',
+    ];
+
+    try {
+      const shareModule = NativeModules.DiagnosticShare;
+      if (!shareModule?.shareTextFile) {
+        throw new Error('Android diagnostic file-sharing module is unavailable.');
+      }
+      await shareModule.shareTextFile(fileName, lines.join('\n'));
+      Alert.alert('Diagnostic log ready', 'Choose an app from Android’s share sheet to send the TXT file.');
+    } catch (err) {
+      Alert.alert('Export failed', err instanceof Error ? err.message : String(err));
+    }
+  };
 
   const handleLoadPaired = async () => {
     try {
@@ -192,6 +257,32 @@ export function WorkoutScreen({profile, workouts, onWorkoutsUpdated}: Props) {
             {connectedName ? 'Disconnect' : 'Find DT5'}
           </Text>
         </Pressable>
+      </View>
+
+      <View style={styles.captureBox}>
+        <Text style={styles.captureTitle}>
+          {isCapturing ? '● DIAGNOSTIC CAPTURE RUNNING' : 'DIAGNOSTIC CAPTURE'}
+        </Text>
+        <View style={styles.captureButtons}>
+          {!isCapturing ? (
+            <Pressable style={styles.captureBtn} onPress={handleStartCapture}>
+              <Text style={styles.captureBtnText}>Start Capture</Text>
+            </Pressable>
+          ) : (
+            <Pressable style={styles.captureStopBtn} onPress={handleStopCapture}>
+              <Text style={styles.captureBtnText}>Stop Capture</Text>
+            </Pressable>
+          )}
+          <Pressable
+            style={[styles.captureBtn, isCapturing && styles.captureBtnDisabled]}
+            onPress={handleExportCapture}
+            disabled={isCapturing || captureRef.current.length === 0}>
+            <Text style={styles.captureBtnText}>Export TXT</Text>
+          </Pressable>
+        </View>
+        <Text style={styles.captureHint}>
+          Start capture before connecting to include Bluetooth initialisation. Stop before exporting.
+        </Text>
       </View>
 
       {!connectedName && pairedDevices.length > 0 && (
@@ -325,6 +416,33 @@ const styles = StyleSheet.create({
     borderRadius: 8,
   },
   smallBtnText: {color: '#FFFFFF', fontWeight: '600'},
+  captureBox: {
+    backgroundColor: '#0B0F17',
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: '#374151',
+    padding: 12,
+    marginBottom: 12,
+  },
+  captureTitle: {color: '#E5E7EB', fontSize: 12, fontWeight: '800', letterSpacing: 0.8},
+  captureButtons: {flexDirection: 'row', gap: 8, marginTop: 10},
+  captureBtn: {
+    flex: 1,
+    backgroundColor: '#1D4ED8',
+    paddingVertical: 11,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  captureStopBtn: {
+    flex: 1,
+    backgroundColor: '#B91C1C',
+    paddingVertical: 11,
+    borderRadius: 8,
+    alignItems: 'center',
+  },
+  captureBtnDisabled: {opacity: 0.35},
+  captureBtnText: {color: '#FFFFFF', fontWeight: '700', fontSize: 13},
+  captureHint: {color: '#9CA3AF', fontSize: 11, marginTop: 8, lineHeight: 16},
   deviceList: {marginBottom: 12, gap: 6},
   deviceItem: {
     backgroundColor: '#111827',
