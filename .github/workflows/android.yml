@@ -26,6 +26,11 @@ jobs:
           cp App.tsx LifespanDT5Sync/App.tsx
           cp -R src LifespanDT5Sync/src
           cp android/app/src/main/AndroidManifest.xml LifespanDT5Sync/android/app/src/main/AndroidManifest.xml
+          mkdir -p LifespanDT5Sync/android/app/src/main/java/com/lifespandt5sync
+          mkdir -p LifespanDT5Sync/android/app/src/main/res/xml
+          cp android/app/src/main/java/com/lifespandt5sync/DiagnosticSharePackage.kt LifespanDT5Sync/android/app/src/main/java/com/lifespandt5sync/DiagnosticSharePackage.kt
+          cp android/app/src/main/res/xml/diagnostic_file_paths.xml LifespanDT5Sync/android/app/src/main/res/xml/diagnostic_file_paths.xml
+          sed -i '/\/\/ add(MyReactNativePackage())/a\              add(DiagnosticSharePackage())' LifespanDT5Sync/android/app/src/main/java/com/lifespandt5sync/MainApplication.kt
           cd LifespanDT5Sync
           npm install --no-audit --no-fund
       - name: Set Android minimum SDK for Health Connect
