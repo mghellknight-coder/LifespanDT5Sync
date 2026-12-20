@@ -7,13 +7,23 @@ import RNBluetoothClassic, {
 import {
   COMMAND_SPACING_MS,
   LIFESPAN_COMMANDS,
+  LIFESPAN_INIT_SEQUENCE,
   LIFESPAN_SPP_UUID,
   POLL_INTERVAL_MS,
+  RESPONSE_TIMEOUT_MS,
 } from '../config/lifespanProtocol';
 import {HexLogEntry, TreadmillTelemetry} from '../types/workout';
 
+type QueryLabel = 'SPEED' | 'STEPS' | 'CALORIES' | 'DISTANCE' | 'TIME';
 type TelemetryListener = (data: Partial<TreadmillTelemetry>) => void;
 type LogListener = (entry: HexLogEntry) => void;
+
+interface PendingResponse {
+  label: string;
+  resolve: (frame: number[]) => void;
+  reject: (error: Error) => void;
+  timeout: ReturnType<typeof setTimeout>;
+}
 
 function bytesToHex(bytes: number[]): string {
   return bytes.map(b => b.toString(16).padStart(2, '0').toUpperCase()).join(' ');
@@ -37,9 +47,9 @@ export class LifespanSppService {
   private pollTimer: ReturnType<typeof setInterval> | null = null;
   private isPollingBusy = false;
   private rxBuffer: number[] = [];
+  private pendingResponse: PendingResponse | null = null;
   private onTelemetry: TelemetryListener | null = null;
   private onLog: LogListener | null = null;
-  private lastCommand: 'SPEED' | 'STEPS' | 'DISTANCE' | null = null;
 
   public setListeners(onTelemetry: TelemetryListener, onLog: LogListener) {
     this.onTelemetry = onTelemetry;
@@ -47,10 +57,7 @@ export class LifespanSppService {
   }
 
   private log(direction: 'TX' | 'RX' | 'SYS', payload: string) {
-    if (!this.onLog) {
-      return;
-    }
-    this.onLog({
+    this.onLog?.({
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       timestamp: new Date().toISOString().slice(11, 23),
       direction,
@@ -89,8 +96,8 @@ export class LifespanSppService {
   }
 
   public async connect(device: BluetoothDevice): Promise<boolean> {
-    this.disconnect();
-    this.log('SYS', `Connecting to ${device.name || device.address} via SPP...`);
+    await this.disconnect();
+    this.log('SYS', `Connecting to ${device.name || device.address} via Bluetooth Classic SPP...`);
 
     const connected = await device.connect({
       CONNECTOR_TYPE: 'rfcomm',
@@ -109,14 +116,31 @@ export class LifespanSppService {
     this.readSubscription = device.onDataReceived((event: BluetoothDeviceReadEvent) => {
       this.handleIncomingData(event.data);
     });
+    this.log('SYS', `Connected to ${device.name || device.address}. Starting original SPP initialisation...`);
 
-    this.log('SYS', `Connected to ${device.name || device.address}.`);
+    try {
+      // The original SPP implementation performs four request/response
+      // exchanges before it begins polling telemetry.
+      for (let i = 0; i < LIFESPAN_INIT_SEQUENCE.length; i++) {
+        await this.sendAndReceive(`INIT ${i + 1}/4`, LIFESPAN_INIT_SEQUENCE[i]);
+        await sleep(COMMAND_SPACING_MS);
+      }
+      this.log('SYS', 'SPP initialisation sequence completed.');
+    } catch (err) {
+      this.log('SYS', `Initialisation warning: ${err instanceof Error ? err.message : String(err)}. Continuing with telemetry polling.`);
+    }
+
     this.startPolling();
     return true;
   }
 
   public async disconnect(): Promise<void> {
     this.stopPolling();
+    if (this.pendingResponse) {
+      clearTimeout(this.pendingResponse.timeout);
+      this.pendingResponse.reject(new Error('Disconnected while waiting for treadmill response.'));
+      this.pendingResponse = null;
+    }
     if (this.readSubscription) {
       this.readSubscription.remove();
       this.readSubscription = null;
@@ -138,6 +162,7 @@ export class LifespanSppService {
 
   private startPolling() {
     this.stopPolling();
+    void this.runPollCycle();
     this.pollTimer = setInterval(() => {
       void this.runPollCycle();
     }, POLL_INTERVAL_MS);
@@ -150,17 +175,44 @@ export class LifespanSppService {
     }
   }
 
-  private async sendCommand(
-    label: 'SPEED' | 'STEPS' | 'DISTANCE',
-    bytes: readonly number[],
-  ): Promise<void> {
+  private async sendAndReceive(label: string, bytes: readonly number[]): Promise<number[]> {
     if (!this.device) {
-      return;
+      throw new Error('Not connected to the treadmill.');
     }
-    this.lastCommand = label;
-    const rawStr = String.fromCharCode(...bytes);
-    await this.device.write(rawStr, 'latin1');
-    this.log('TX', `[${label}] ${bytesToHex([...bytes])}`);
+    if (this.pendingResponse) {
+      throw new Error('A previous treadmill response is still pending.');
+    }
+
+    const responsePromise = new Promise<number[]>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        if (this.pendingResponse?.label === label) {
+          this.pendingResponse = null;
+        }
+        reject(new Error(`Timed out waiting for response to ${label}.`));
+      }, RESPONSE_TIMEOUT_MS);
+      this.pendingResponse = {label, resolve, reject, timeout};
+    });
+
+    try {
+      await this.device.write(String.fromCharCode(...bytes), 'latin1');
+      this.log('TX', `[${label}] ${bytesToHex([...bytes])}`);
+    } catch (err) {
+      if (this.pendingResponse?.label === label) {
+        clearTimeout(this.pendingResponse.timeout);
+        this.pendingResponse = null;
+      }
+      throw err;
+    }
+
+    const frame = await responsePromise;
+    this.log('SYS', `[${label}] decoded response ${bytesToHex(frame)}`);
+    return frame;
+  }
+
+  private async query(label: QueryLabel, bytes: readonly number[]): Promise<void> {
+    const frame = await this.sendAndReceive(label, bytes);
+    this.decodeResponse(label, frame);
+    await sleep(COMMAND_SPACING_MS);
   }
 
   private async runPollCycle(): Promise<void> {
@@ -169,11 +221,13 @@ export class LifespanSppService {
     }
     this.isPollingBusy = true;
     try {
-      await this.sendCommand('SPEED', LIFESPAN_COMMANDS.SPEED);
-      await sleep(COMMAND_SPACING_MS);
-      await this.sendCommand('STEPS', LIFESPAN_COMMANDS.STEPS);
-      await sleep(COMMAND_SPACING_MS);
-      await this.sendCommand('DISTANCE', LIFESPAN_COMMANDS.DISTANCE);
+      // Match the original request/response sequence; never queue commands
+      // before the previous six-byte reply has arrived.
+      await this.query('SPEED', LIFESPAN_COMMANDS.SPEED);
+      await this.query('STEPS', LIFESPAN_COMMANDS.STEPS);
+      await this.query('CALORIES', LIFESPAN_COMMANDS.CALORIES);
+      await this.query('DISTANCE', LIFESPAN_COMMANDS.DISTANCE);
+      await this.query('TIME', LIFESPAN_COMMANDS.TIME);
     } catch (err) {
       this.log('SYS', `Poll error: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -189,45 +243,82 @@ export class LifespanSppService {
     this.log('RX', bytesToHex(incomingBytes));
     this.rxBuffer.push(...incomingBytes);
 
-    while (this.rxBuffer.length >= 5) {
-      const headerIdx = this.rxBuffer.indexOf(0xa1);
+    // Brandon's SPP implementation reads six bytes per reply. On this DT5
+    // the observed response prefix is FD FD (not the A1 command prefix).
+    while (this.rxBuffer.length >= 6) {
+      let headerIdx = -1;
+      for (let i = 0; i < this.rxBuffer.length - 1; i++) {
+        if (this.rxBuffer[i] === 0xfd && this.rxBuffer[i + 1] === 0xfd) {
+          headerIdx = i;
+          break;
+        }
+      }
+
       if (headerIdx === -1) {
-        this.rxBuffer = [];
+        // Retain a trailing FD in case the two-byte prefix is split between reads.
+        const keep = this.rxBuffer[this.rxBuffer.length - 1] === 0xfd ? [0xfd] : [];
+        this.rxBuffer = keep;
         return;
       }
       if (headerIdx > 0) {
+        this.log('SYS', `Discarded ${headerIdx} byte(s) before FD FD response header.`);
         this.rxBuffer = this.rxBuffer.slice(headerIdx);
       }
-      if (this.rxBuffer.length < 5) {
+      if (this.rxBuffer.length < 6) {
         return;
       }
 
-      const frame = this.rxBuffer.slice(0, 5);
-      this.rxBuffer = this.rxBuffer.slice(5);
-      this.parseFrame(frame);
+      const frame = this.rxBuffer.slice(0, 6);
+      this.rxBuffer = this.rxBuffer.slice(6);
+      const pending = this.pendingResponse;
+      if (pending) {
+        clearTimeout(pending.timeout);
+        this.pendingResponse = null;
+        pending.resolve(frame);
+      } else {
+        this.log('SYS', `Unsolicited six-byte response: ${bytesToHex(frame)}`);
+      }
     }
   }
 
-  private parseFrame(frame: number[]) {
-    if (!this.onTelemetry) {
-      return;
-    }
-    const cmdEcho = frame[1];
-    const b2 = frame[2];
-    const b3 = frame[3];
+  private decodeResponse(label: QueryLabel, frame: number[]) {
+    const whole = frame[2];
+    const fraction = frame[3];
     const rawHex = bytesToHex(frame);
 
-    if (cmdEcho === 0x81 || this.lastCommand === 'SPEED') {
-      const mphOrKmhTenths = b2 + b3 / 100;
-      const speedKmh = Number((mphOrKmhTenths * 1.60934).toFixed(2));
-      this.onTelemetry({speedKmh, rawHex});
-    } else if (cmdEcho === 0x85 || this.lastCommand === 'STEPS') {
-      const steps = (b2 << 8) | b3;
-      this.onTelemetry({steps, rawHex});
-    } else if (cmdEcho === 0x88 || this.lastCommand === 'DISTANCE') {
-      const distMiles = b2 + b3 / 100;
-      const distanceKm = Number((distMiles * 1.60934).toFixed(3));
-      this.onTelemetry({distanceKm, rawHex});
+    switch (label) {
+      case 'SPEED': {
+        // Original project reports treadmill speed in MPH.
+        const speedMph = whole + fraction / 100;
+        const speedKmh = Number((speedMph * 1.60934).toFixed(2));
+        this.onTelemetry?.({speedKmh, rawHex});
+        break;
+      }
+      case 'STEPS': {
+        const steps = (whole << 8) | fraction;
+        this.onTelemetry?.({steps, rawHex});
+        break;
+      }
+      case 'CALORIES': {
+        const calories = (whole << 8) | fraction;
+        this.onTelemetry?.({calories, rawHex});
+        break;
+      }
+      case 'DISTANCE': {
+        // Original project reports treadmill distance in miles.
+        const distanceMiles = whole + fraction / 100;
+        const distanceKm = Number((distanceMiles * 1.60934).toFixed(3));
+        this.onTelemetry?.({distanceKm, rawHex});
+        break;
+      }
+      case 'TIME': {
+        const hours = whole;
+        const minutes = fraction;
+        const seconds = frame[4];
+        const durationSec = hours * 3600 + minutes * 60 + seconds;
+        this.onTelemetry?.({treadmillTimeSec: durationSec, rawHex});
+        break;
+      }
     }
   }
 }
